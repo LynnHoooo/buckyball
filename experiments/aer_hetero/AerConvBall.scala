@@ -7,18 +7,11 @@ import framework.acc.balldomain.configs.BallDomainParam
 import framework.acc.frontend.configs.FrontendParam
 import framework.acc.memdomain.configs.MemDomainParam
 
-/** Event-Driven Shared-Bank SNN Ball with 2D Event Convolution AGU (AerBall v2).
+/** Event-Driven Shared-Bank SNN Ball with 2D Event Convolution AGU (AerConvBall).
   *
-  * Supports both FC mode (convMode=0) and 2D Event-Driven Scatter Convolution
-  * (convMode=1, NullHop/Speck-style) with 0 KB private weight SRAM:
-  *   - bankRead(0) (op1_bank): double-buffered 16-bit AER stream (8 events/beat)
-  *       * FC mode  : ev[15]=marker, ev[11:0]=pre_id
-  *       * Conv mode: ev[15]=marker, ev[14:11]=x (0..15), ev[10:7]=y (0..15), ev[6:0]=c_in (0..127)
-  *   - bankRead(1) (op2_bank): pipelined INT4 weight lookup (32 output channels/beat)
-  *       * FC mode  : addr = wBaseRow + pre_id
-  *       * Conv mode: addr = wBaseRow + c_in * (K*K) + ky * K + kx
-  *   - bankWrite(0) (wr_bank): class counters or packed 16-bit (ox, oy, c_out) AER output
-  *   - On-chip vmTile: 64 pixels (8x8) x 32 channels x 12-bit (~3 KB), zero RAW hazards via dstPixQ
+  * Uses a 1R1W SyncReadMem (3 KB, maps to Xilinx BRAM / ASIC SRAM macro) with
+  * 1-cycle RAW forwarding bypass to eliminate register-file explosion while
+  * preserving 1-cycle/tap pipelined throughput and 0 KB private weight SRAM.
   */
 @instantiable
 class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id: Int)
@@ -32,17 +25,18 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
 
   private val laneWidth = 32
   private val maxPixels = 64 // 8x8 output spatial tile
+  private val vmRowBits = laneWidth * 12
 
-  // 3 KB local membrane-potential tile (64 pixels x 32 channels x 12-bit)
-  val vmTile  = Mem(maxPixels, UInt((laneWidth * 12).W))
+  // 3 KB synchronous 1R1W SRAM (64 x 384-bit -> maps cleanly to BRAM / SRAM macro)
+  val vmTile  = SyncReadMem(maxPixels, UInt(vmRowBits.W))
   val thresh  = RegInit(VecInit(Seq.fill(laneWidth)(1.U(12.W))))
   val leakVal = RegInit(VecInit(Seq.fill(laneWidth)(0.U(7.W))))
 
   val classCounts  = RegInit(VecInit(Seq.fill(16)(0.U(32.W))))
   val outputSpikes = RegInit(0.U(32.W))
 
-  val sIdle :: sResetTile :: sLoadCfg :: sStream :: sDrainWeights :: sFireAndLeak :: sEnqueueSpikes :: sFlushAer :: sWaitFlushAer :: sWriteOut :: sWaitWrite :: sComplete :: Nil =
-    Enum(12)
+  val sIdle :: sResetTile :: sLoadCfg :: sStream :: sDrainWeights :: sFireRead :: sFireAndLeak :: sEnqueueSpikes :: sFlushAer :: sWaitFlushAer :: sWriteOut :: sWaitWrite :: sComplete :: Nil =
+    Enum(13)
   val state = RegInit(sIdle)
 
   val reqReg        = Reg(new framework.acc.balldomain.ball.blink.BallCommand(fp, mp))
@@ -51,17 +45,14 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
 
   // 2D Event Conv AGU configuration
   val convModeReg    = RegInit(false.B)
-  val kernelSizeReg  = RegInit(3.U(3.W)) // 1 or 3
-  val padReg         = RegInit(1.U(2.W)) // 0 or 1
-  val stride2Reg     = RegInit(false.B)  // false=stride 1, true=stride 2
-  val tileWMinus1Reg = RegInit(7.U(3.W)) // output tile width - 1 (0..7 -> 1..8)
-  val tileHMinus1Reg = RegInit(7.U(3.W)) // output tile height - 1 (0..7 -> 1..8)
+  val kernelSizeReg  = RegInit(3.U(3.W))
+  val padReg         = RegInit(1.U(2.W))
+  val stride2Reg     = RegInit(false.B)
+  val tileWMinus1Reg = RegInit(7.U(3.W))
+  val tileHMinus1Reg = RegInit(7.U(3.W))
 
-  // AGU micro-counters (kx, ky) for active event scatter
-  val kxReg = RegInit(0.U(3.W))
-  val kyReg = RegInit(0.U(3.W))
-
-  // Tile sweep index (for reset and fire+leak)
+  val kxReg     = RegInit(0.U(3.W))
+  val kyReg     = RegInit(0.U(3.W))
   val pixIdxReg = RegInit(0.U(6.W))
 
   // Config load counters
@@ -92,6 +83,26 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
   val dstPixQ     = Module(new Queue(UInt(6.W), 16))
   val fireMaskReg = RegInit(0.U(laneWidth.W))
 
+  // 1-cycle SyncReadMem update pipeline + RAW forwarding register
+  val updValid    = RegInit(false.B)
+  val updPix      = RegInit(0.U(6.W))
+  val updWData    = Reg(UInt(128.W))
+  val lastWrValid = RegInit(false.B)
+  val lastWrPix   = RegInit(0.U(6.W))
+  val lastWrData  = Reg(UInt(vmRowBits.W))
+
+  // Single 1R1W port wires for vmTile
+  val vmRdEn   = WireDefault(false.B)
+  val vmRdAddr = WireDefault(0.U(6.W))
+  val vmRdData = vmTile.read(vmRdAddr, vmRdEn)
+
+  val vmWrEn   = WireDefault(false.B)
+  val vmWrAddr = WireDefault(0.U(6.W))
+  val vmWrData = WireDefault(0.U(vmRowBits.W))
+  when(vmWrEn) {
+    vmTile.write(vmWrAddr, vmWrData)
+  }
+
   // Output AER packing buffer (8 x 16-bit events per 128-bit beat)
   val aerOutBuf      = RegInit(VecInit(Seq.fill(8)(0.U(16.W))))
   val aerOutCnt      = RegInit(0.U(4.W))
@@ -113,6 +124,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       for (c <- 0 until 16) { classCounts(c) := 0.U }
       outputSpikes := 0.U
       pixIdxReg    := 0.U
+      lastWrValid  := false.B
       state        := sResetTile
     }.elsewhen(funct7 === 17.U) {
       val nn  = rs2(5, 0)
@@ -130,6 +142,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       cfgTotalBeats  := (cnt +& 3.U) >> 2
       cfgReqIdx      := 0.U
       cfgRespIdx     := 0.U
+      lastWrValid    := false.B
       state          := sLoadCfg
     }.elsewhen(funct7 === 55.U) {
       aerTotalReg         := rs2(15, 0)
@@ -147,17 +160,21 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       kxReg               := 0.U
       kyReg               := 0.U
       pixIdxReg           := 0.U
+      updValid            := false.B
+      lastWrValid         := false.B
       aerOutCnt           := 0.U
       aerOutBeatIdx       := 0.U
       aerOutTotal         := 0.U
       aerFlushFinal       := false.B
-      state               := Mux(rs2(15, 0) === 0.U, Mux(rs2(49), sComplete, sFireAndLeak), sStream)
+      state               := Mux(rs2(15, 0) === 0.U, Mux(rs2(49), sComplete, sFireRead), sStream)
     }
   }
 
   // Clear vmTile (1 cycle in FC mode, 64 cycles in 8x8 Conv mode)
   when(state === sResetTile) {
-    vmTile.write(pixIdxReg, 0.U((laneWidth * 12).W))
+    vmWrEn   := true.B
+    vmWrAddr := pixIdxReg
+    vmWrData := 0.U(vmRowBits.W)
     val lastResetPix = Mux(convModeReg, 63.U(6.W), 0.U(6.W))
     when(pixIdxReg === lastResetPix) {
       state := sComplete
@@ -166,9 +183,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
     }
   }
 
-  // ---------------------------------------------------------------------------
   // Port 0: bankRead(0) -> Config load OR Double-buffered AER prefetch
-  // ---------------------------------------------------------------------------
   val br0 = io.bankRead(0)
   br0.bank_id  := reqReg.op1_bank
   br0.rob_id   := reqReg.rob_id
@@ -221,9 +236,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
     }
   }
 
-  // ---------------------------------------------------------------------------
   // Port 1: 2D Event Conv AGU + bankRead(1) Pipelined INT4 Weight Lookup
-  // ---------------------------------------------------------------------------
   val br1 = io.bankRead(1)
   br1.bank_id  := reqReg.op2_bank
   br1.rob_id   := reqReg.rob_id
@@ -233,7 +246,6 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
   val isMarker      = curEv16(15)
   val canIssueEvent = (state === sStream) && aerBeatValid && (aerIssuedReg < aerTotalReg)
 
-  // Decode 2D event coordinates (x: 4b, y: 4b, c_in: 7b)
   val evX = curEv16(14, 11)
   val evY = curEv16(10, 7)
   val evC = curEv16(6, 0)
@@ -245,12 +257,12 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
   val oyS      = Mux(stride2Reg, rawOy >> 1, rawOy)
   val inBounds = strideOk && (oxS >= 0.S) && (oxS <= tileWMinus1Reg.zext) && (oyS >= 0.S) && (oyS <= tileHMinus1Reg.zext)
 
-  val kLast    = kernelSizeReg - 1.U
+  val kLast     = kernelSizeReg - 1.U
   val isLastTap = !convModeReg || (kxReg === kLast && kyReg === kLast)
-  val kSq      = Mux(kernelSizeReg === 1.U, 1.U(4.W), 9.U(4.W))
-  val convWOff = evC * kSq + kyReg * kernelSizeReg + kxReg
-  val wAddr    = wBaseRow + Mux(convModeReg, convWOff, curEv16(11, 0))
-  val dstPix   = Mux(convModeReg, Cat(oyS(2, 0), oxS(2, 0)), 0.U(6.W))
+  val kSq       = Mux(kernelSizeReg === 1.U, 1.U(4.W), 9.U(4.W))
+  val convWOff  = evC * kSq + kyReg * kernelSizeReg + kxReg
+  val wAddr     = wBaseRow + Mux(convModeReg, convWOff, curEv16(11, 0))
+  val dstPix    = Mux(convModeReg, Cat(oyS(2, 0), oxS(2, 0)), 0.U(6.W))
 
   val validTap      = canIssueEvent && !isMarker && (!convModeReg || inBounds)
   val skipTap       = canIssueEvent && !isMarker && convModeReg && !inBounds
@@ -300,15 +312,24 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
     }
   }
 
-  // Pipelined 32-lane INT4 scatter-accumulate into vmTile(pix)
+  // Stage 1: On weight response, issue SyncReadMem read for destination pixel
   when(br1.io.resp.fire) {
-    val pix     = dstPixQ.io.deq.bits
-    val oldRow  = vmTile.read(pix)
-    val wData   = br1.io.resp.bits.data.asUInt
+    vmRdEn   := true.B
+    vmRdAddr := dstPixQ.io.deq.bits
+    updValid := true.B
+    updPix   := dstPixQ.io.deq.bits
+    updWData := br1.io.resp.bits.data.asUInt
+  }.otherwise {
+    updValid := false.B
+  }
+
+  // Stage 2: Accumulate 32 INT4 weights with 1-cycle RAW forwarding bypass
+  when(updValid) {
+    val oldRow   = Mux(lastWrValid && (lastWrPix === updPix), lastWrData, vmRdData)
     val newLanes = Wire(Vec(laneWidth, SInt(12.W)))
     for (j <- 0 until laneWidth) {
       val curV   = oldRow(12 * j + 11, 12 * j).asSInt
-      val w_j    = wData(4 * j + 3, 4 * j).asSInt
+      val w_j    = updWData(4 * j + 3, 4 * j).asSInt
       val sum13  = curV.pad(13) +& w_j.pad(13)
       val sumClamped = Mux(
         sum13 > 2047.S,
@@ -317,33 +338,45 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       )
       newLanes(j) := Mux(j.U < numNeuronsReg, sumClamped, curV)
     }
-    vmTile.write(pix, newLanes.asUInt)
+    val packedNew = newLanes.asUInt
+    vmWrEn      := true.B
+    vmWrAddr    := updPix
+    vmWrData    := packedNew
+    lastWrValid := true.B
+    lastWrPix   := updPix
+    lastWrData  := packedNew
+  }.otherwise {
+    lastWrValid := false.B
   }
 
   when(state === sStream && (aerIssuedReg >= aerTotalReg)) {
     state := sDrainWeights
   }
 
-  when(state === sDrainWeights && !dstPixQ.io.deq.valid) {
+  when(state === sDrainWeights && !dstPixQ.io.deq.valid && !updValid) {
     when(deferFireReg) {
       state := sComplete
     }.otherwise {
       pixIdxReg := 0.U
-      state     := sFireAndLeak
+      state     := sFireRead
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Unified Fire + Reset + Leak across output tile (1 pixel in FC, 64 in Conv)
-  // ---------------------------------------------------------------------------
+  // Unified Fire + Reset + Leak across output tile (1-cycle SyncReadMem read)
   val maxActivePix = Mux(convModeReg, Cat(tileHMinus1Reg, tileWMinus1Reg), 0.U(6.W))
 
+  when(state === sFireRead) {
+    vmRdEn   := true.B
+    vmRdAddr := pixIdxReg
+    state    := sFireAndLeak
+  }
+
   when(state === sFireAndLeak) {
-    val curX   = pixIdxReg(2, 0)
-    val curY   = pixIdxReg(5, 3)
-    val pixOk  = !convModeReg || (curX <= tileWMinus1Reg && curY <= tileHMinus1Reg)
-    val oldRow = vmTile.read(pixIdxReg)
-    val fires  = Wire(Vec(laneWidth, Bool()))
+    val curX      = pixIdxReg(2, 0)
+    val curY      = pixIdxReg(5, 3)
+    val pixOk     = !convModeReg || (curX <= tileWMinus1Reg && curY <= tileHMinus1Reg)
+    val oldRow    = vmRdData
+    val fires     = Wire(Vec(laneWidth, Bool()))
     val nextLanes = Wire(Vec(laneWidth, SInt(12.W)))
 
     for (j <- 0 until laneWidth) {
@@ -362,7 +395,9 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       nextLanes(j) := Mux(active, Mux(fired, 0.S, leakedV), curV)
     }
     when(pixOk) {
-      vmTile.write(pixIdxReg, nextLanes.asUInt)
+      vmWrEn   := true.B
+      vmWrAddr := pixIdxReg
+      vmWrData := nextLanes.asUInt
     }
     val fMask = fires.asUInt
     when(fMask =/= 0.U) {
@@ -370,6 +405,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       state       := sEnqueueSpikes
     }.elsewhen(pixIdxReg < maxActivePix) {
       pixIdxReg := pixIdxReg + 1.U
+      state     := sFireRead
     }.otherwise {
       when(emitAerOutReg && (aerOutCnt > 0.U)) {
         aerFlushFinal := true.B
@@ -400,7 +436,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
         when(rem === 0.U && hasMorePix) {
           pixIdxReg      := pixIdxReg + 1.U
           aerFlushFinal  := false.B
-          aerResumeState := sFireAndLeak
+          aerResumeState := sFireRead
         }.elsewhen(rem === 0.U && !hasMorePix) {
           aerFlushFinal  := true.B
           aerResumeState := sWriteOut
@@ -413,7 +449,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
         aerOutCnt := aerOutCnt + 1.U
         when(hasMorePix) {
           pixIdxReg := pixIdxReg + 1.U
-          state     := sFireAndLeak
+          state     := sFireRead
         }.otherwise {
           aerFlushFinal := true.B
           state         := sFlushAer
@@ -433,7 +469,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
       when(rem === 0.U) {
         when(hasMorePix) {
           pixIdxReg := pixIdxReg + 1.U
-          state     := sFireAndLeak
+          state     := sFireRead
         }.otherwise {
           wrBeatIdx := 0.U
           state     := sWriteOut
@@ -442,9 +478,7 @@ class AerConvBall(fp: FrontendParam, mp: MemDomainParam, bp: BallDomainParam, id
     }
   }
 
-  // ---------------------------------------------------------------------------
   // bankWrite(0) -> Class counters or packed 16-bit (ox, oy, c_out) AER output
-  // ---------------------------------------------------------------------------
   val bw = io.bankWrite(0)
   bw.bank_id  := reqReg.wr_bank
   bw.rob_id   := reqReg.rob_id
