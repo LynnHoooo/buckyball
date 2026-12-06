@@ -1,0 +1,56 @@
+[
+  {
+    "duty_pct": 2,
+    "gem_cyc": 83968,
+    "het_cyc": 2978,
+    "cyc_speedup": 28.2,
+    "gem_e_uj": 1.237,
+    "het_e_uj": 0.02,
+    "e_reduction": 62.61
+  },
+  {
+    "duty_pct": 5,
+    "gem_cyc": 83968,
+    "het_cyc": 5121,
+    "cyc_speedup": 16.4,
+    "gem_e_uj": 1.237,
+    "het_e_uj": 0.049,
+    "e_reduction": 25.31
+  },
+  {
+    "duty_pct": 10,
+    "gem_cyc": 83968,
+    "het_cyc": 8692,
+    "cyc_speedup": 9.66,
+    "gem_e_uj": 1.237,
+    "het_e_uj": 0.097,
+    "e_reduction": 12.7
+  },
+  {
+    "duty_pct": 20,
+    "gem_cyc": 83968,
+    "het_cyc": 15835,
+    "cyc_speedup": 5.3,
+    "gem_e_uj": 1.237,
+    "het_e_uj": 0.195,
+    "e_reduction": 6.36
+  },
+  {
+    "duty_pct": 50,
+    "gem_cyc": 83968,
+    "het_cyc": 37265,
+    "cyc_speedup": 2.25,
+    "gem_e_uj": 1.237,
+    "het_e_uj": 0.486,
+    "e_reduction": 2.55
+  },
+  {
+    "duty_pct": 100,
+    "gem_cyc": 83968,
+    "het_cyc": 72981,
+    "cyc_speedup": 1.15,
+    "gem_e_uj": 1.237,
+    "het_e_uj": 0.971,
+    "e_reduction": 1.27
+  }
+]
