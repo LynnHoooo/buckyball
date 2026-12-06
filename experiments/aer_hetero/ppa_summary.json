@@ -1,0 +1,29 @@
+{
+  "AerBall_PR147": {
+    "xilinx_lut": 4385,
+    "xilinx_ff": 2079,
+    "xilinx_dsp48": 0,
+    "xilinx_bram": 0,
+    "xilinx_ldce": 0,
+    "xilinx_bufg": 1,
+    "asic_nand": 17256,
+    "asic_not": 7072,
+    "asic_dff": 2076,
+    "asic_kge": 31.2,
+    "private_weight_sram_kb": 0.0
+  },
+  "Gemmini16x16_BareMesh": {
+    "xilinx_lut": 0,
+    "xilinx_ff": 2048,
+    "xilinx_dsp48": 256,
+    "xilinx_bram": 0,
+    "xilinx_ldce": 0,
+    "xilinx_bufg": 1,
+    "asic_nand": 211456,
+    "asic_not": 104448,
+    "asic_dff": 9216,
+    "asic_kge": 309.8,
+    "private_weight_sram_kb": 0.0
+  },
+  "area_ratio_aer_vs_gemmini_pct": 10.1
+}
